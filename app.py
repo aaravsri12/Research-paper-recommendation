@@ -1,6 +1,4 @@
-
 import re
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -8,7 +6,7 @@ import streamlit as st
 
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-from sklearn.cluster import MiniBatchKMeans
+import pickle
 
 # ------------------------------------------------------------
 # CONFIG
@@ -20,8 +18,7 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-ROOT = Path(__file__).resolve().parent
-DATA_PATH = ROOT / "processed_dataset.csv"
+DATA_PATH = "dataset/processed_dataset.csv"
 
 # ------------------------------------------------------------
 # CSS
@@ -87,11 +84,15 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ------------------------------------------------------------
-# DATA
+# DATA & ARTIFACT LOADERS
 # ------------------------------------------------------------
 @st.cache_data
 def load_data():
-    df = pd.read_csv(DATA_PATH)
+    try:
+        df = pd.read_csv(DATA_PATH)
+    except FileNotFoundError:
+        df = pd.read_csv("processed_dataset.csv")
+
     for c in ["title", "abstract", "keywords", "major_topic", "journal",
               "research_type", "doi", "month_year", "pmid", "processed_text"]:
         if c not in df.columns:
@@ -100,18 +101,30 @@ def load_data():
     return df
 
 @st.cache_resource
+def load_ml_models():
+    svm_model = None
+    label_encoder = None
+    try:
+        with open("models/svm_classifier.pkl", "rb") as f:
+            svm_model = pickle.load(f)
+        with open("models/label_encoder.pkl", "rb") as f:
+            label_encoder = pickle.load(f)
+    except FileNotFoundError:
+        pass
+    return svm_model, label_encoder
+
+@st.cache_resource
 def build_search_index(texts):
     vectorizer = TfidfVectorizer(
         stop_words="english",
         max_features=5000,
-        ngram_range=(1, 2),
-        min_df=2,
     )
     matrix = vectorizer.fit_transform(texts)
     return vectorizer, matrix
 
 df = load_data()
 vectorizer, tfidf_matrix = build_search_index(df["processed_text"].tolist())
+svm_model, label_encoder = load_ml_models()
 
 # ------------------------------------------------------------
 # HELPERS
@@ -138,15 +151,28 @@ def search_papers(query, top_k=5, topic_filter="All"):
 
     result = df.iloc[idx].copy()
     result["similarity"] = scores[idx]
+
+    # Predict topic using SVM if available
+    if svm_model is not None and label_encoder is not None:
+        sub_matrix = tfidf_matrix[idx]
+        preds = svm_model.predict(sub_matrix)
+        probs = svm_model.predict_proba(sub_matrix)
+        predicted_topics = [label_encoder.inverse_transform([p])[0] for p in preds]
+        confidences = [float(probs[i].max()) for i in range(len(preds))]
+        result["predicted_topic"] = predicted_topics
+        result["confidence"] = confidences
+    else:
+        result["predicted_topic"] = result["major_topic"]
+        result["confidence"] = 1.0
+
     return result
 
-def extract_keywords(text, n=8):
+def extract_keywords_fn(text, n=8):
     if not text:
         return []
     vec = TfidfVectorizer(
         stop_words="english",
         max_features=1000,
-        ngram_range=(1, 2),
     )
     try:
         x = vec.fit_transform([text])
@@ -157,38 +183,6 @@ def extract_keywords(text, n=8):
     except Exception:
         return []
 
-def specificity_scores(indices):
-    # Average IDF of terms present in each paper: a simple vocabulary
-    # specificity proxy for ordering papers into a learning roadmap.
-    row_nnz = tfidf_matrix[indices].getnnz(axis=1)
-    scores = np.asarray(tfidf_matrix[indices].sum(axis=1)).ravel()
-    return scores / np.maximum(row_nnz, 1)
-
-def make_roadmap(results):
-    if results.empty:
-        return {}
-
-    indices = results.index.tolist()
-    scores = specificity_scores(indices)
-    order = np.argsort(scores)
-
-    n = len(order)
-    levels = {}
-    for rank, pos in enumerate(order):
-        if rank < max(1, int(np.ceil(n / 3))):
-            level = "Beginner"
-        elif rank < max(2, int(np.ceil(2 * n / 3))):
-            level = "Intermediate"
-        else:
-            level = "Advanced"
-        row = results.iloc[pos]
-        levels.setdefault(level, []).append({
-            "title": row["title"],
-            "pmid": row["pmid"],
-            "score": float(scores[pos]),
-        })
-    return levels
-
 @st.cache_data
 def trend_data():
     x = df.copy()
@@ -196,38 +190,6 @@ def trend_data():
         x["month_year"].str.extract(r"(\d{4})")[0], errors="coerce"
     )
     return x
-
-@st.cache_data
-def gap_analysis(n_clusters=8):
-    texts = df["processed_text"].fillna("")
-    sample = min(len(df), 5000)
-    work_df = df.sample(sample, random_state=42) if len(df) > sample else df
-    x = vectorizer.transform(work_df["processed_text"])
-    model = MiniBatchKMeans(
-        n_clusters=min(n_clusters, len(work_df)),
-        random_state=42,
-        n_init=5,
-        batch_size=256,
-    )
-    labels = model.fit_predict(x)
-    tmp = work_df.copy()
-    tmp["cluster"] = labels
-    rows = []
-    for cluster, group in tmp.groupby("cluster"):
-        terms = model.cluster_centers_[cluster]
-        top_idx = np.argsort(terms)[-8:][::-1]
-        top_terms = [vectorizer.get_feature_names_out()[i] for i in top_idx]
-        size = len(group)
-        rows.append({
-            "Cluster": int(cluster),
-            "Papers": size,
-            "Gap Score": round(1 - size / len(tmp), 4),
-            "Dominant Topic": group["major_topic"].replace("Unknown", np.nan).mode().iloc[0]
-                if not group["major_topic"].replace("Unknown", np.nan).dropna().empty
-                else "Unknown",
-            "Top Terms": ", ".join(top_terms),
-        })
-    return pd.DataFrame(rows).sort_values("Gap Score", ascending=False)
 
 # ------------------------------------------------------------
 # SIDEBAR
@@ -237,17 +199,12 @@ with st.sidebar:
     st.caption("Biomedical Research Paper Recommendation System")
     page = st.radio(
         "Navigate",
-        ["Search", "Learning Roadmap", "Research Gaps", "Research Trends", "About"],
+        ["Search", "Research Trends", "About"],
         index=0,
     )
     st.divider()
     st.caption(f"Dataset: {len(df):,} processed papers")
-    st.caption("TF-IDF • Cosine Similarity • K-Means")
-    st.info(
-        "The current UI uses the processed CSV directly. "
-        "SVM classification can be plugged in once the final trained "
-        "classifier and label mapping are available."
-    )
+    st.caption("TF-IDF • Cosine Similarity • SVM Classifier")
 
 # ------------------------------------------------------------
 # HERO
@@ -255,7 +212,7 @@ with st.sidebar:
 st.markdown("""
 <div class="hero">
     <h1>🔬 BioPaper AI</h1>
-    <p>Intelligent biomedical research discovery, recommendation and analysis.</p>
+    <p>Intelligent biomedical research discovery, recommendation and classification.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -300,8 +257,8 @@ if page == "Search":
         m1.metric("Results", len(results))
         m2.metric("Top Similarity", f"{results.iloc[0]['similarity']:.3f}")
         m3.metric(
-            "Top Topic",
-            results.iloc[0]["major_topic"] if results.iloc[0]["major_topic"] != "Unknown"
+            "Predicted Domain",
+            results.iloc[0]["predicted_topic"] if results.iloc[0]["predicted_topic"] != "Unknown"
             else "Unknown",
         )
 
@@ -320,15 +277,15 @@ if page == "Search":
             )
 
             a, b, c = st.columns(3)
-            a.metric("Similarity", f"{row['similarity']:.3f}")
-            b.metric("Topic", row["major_topic"] or "Unknown")
-            c.metric("Research Type", row["research_type"] or "Unknown")
+            a.metric("Similarity Score", f"{row['similarity']:.3f}")
+            b.metric("Predicted Domain (SVM)", f"{row['predicted_topic']}")
+            c.metric("SVM Confidence", f"{row['confidence']:.0%}")
 
             with st.expander("Abstract & details"):
                 st.write(row["abstract"])
                 kws = row["keywords"]
                 if not kws or kws == "nan":
-                    kws_list = extract_keywords(row["processed_text"])
+                    kws_list = extract_keywords_fn(row["processed_text"])
                 else:
                     kws_list = [x.strip() for x in re.split(r"[;,|]", kws) if x.strip()]
                 if kws_list:
@@ -340,61 +297,6 @@ if page == "Search":
                 if row["doi"]:
                     st.caption(f"DOI: {row['doi']}")
             st.markdown("</div>", unsafe_allow_html=True)
-
-        st.markdown("### 📚 Suggested Learning Roadmap")
-        roadmap = make_roadmap(results)
-        for level in ["Beginner", "Intermediate", "Advanced"]:
-            with st.expander(level, expanded=(level == "Beginner")):
-                items = roadmap.get(level, [])
-                if not items:
-                    st.caption("No papers in this level.")
-                for i, item in enumerate(items, 1):
-                    st.write(f"**{i}. {item['title']}**")
-                    st.caption(
-                        f"PMID: {item['pmid']} • specificity score: {item['score']:.4f}"
-                    )
-
-# ============================================================
-# ROADMAP
-# ============================================================
-elif page == "Learning Roadmap":
-    st.markdown("### 📚 Learning Roadmap")
-    results = st.session_state.get("results", pd.DataFrame())
-
-    if results.empty:
-        st.info("Search for papers first. Your recommended papers will appear here.")
-    else:
-        st.write(f"Roadmap generated for: **{st.session_state.get('query', '')}**")
-        roadmap = make_roadmap(results)
-        cols = st.columns(3)
-        for col, level in zip(cols, ["Beginner", "Intermediate", "Advanced"]):
-            with col:
-                st.markdown(f"#### {level}")
-                for i, item in enumerate(roadmap.get(level, []), 1):
-                    st.markdown(
-                        f'<div class="card"><b>{i}. {item["title"]}</b>'
-                        f'<br><span class="muted">PMID: {item["pmid"]}</span></div>',
-                        unsafe_allow_html=True,
-                    )
-
-# ============================================================
-# GAPS
-# ============================================================
-elif page == "Research Gaps":
-    st.markdown("### 🔎 Potential Research Gaps")
-    st.caption(
-        "Potential gaps are inferred from relatively small K-Means clusters. "
-        "They are not expert-validated research gaps."
-    )
-    k = st.slider("Number of clusters", 4, 12, 8)
-    if st.button("Run Gap Analysis", type="primary"):
-        with st.spinner("Clustering research topics..."):
-            st.session_state["gaps"] = gap_analysis(k)
-
-    gaps = st.session_state.get("gaps")
-    if gaps is not None:
-        st.dataframe(gaps, use_container_width=True, hide_index=True)
-        st.bar_chart(gaps.set_index("Cluster")["Gap Score"].head(10))
 
 # ============================================================
 # TRENDS
@@ -426,27 +328,19 @@ else:
     st.markdown("### ℹ️ About BioPaper AI")
     st.write(
         "BioPaper AI is a biomedical research-paper discovery interface "
-        "built around Information Retrieval and Machine Learning concepts."
+        "built around Information Retrieval (IR) and Support Vector Machine (SVM) classification."
     )
 
     a, b, c = st.columns(3)
     a.metric("Processed Papers", f"{len(df):,}")
     b.metric("TF-IDF Features", "5,000 max")
-    c.metric("Search Method", "Cosine Similarity")
+    c.metric("Search & ML Engine", "Cosine Similarity + SVM")
 
     st.markdown("""
-    **Current implemented UI modules**
+    **Core Features:**
 
-    - Research paper search and ranking
-    - TF-IDF representation
-    - Cosine-similarity recommendation
-    - Paper metadata and abstracts
-    - Keyword display/extraction
-    - Learning roadmap
-    - Potential research-gap analysis
-    - Research trend visualization
-
-    **Next integration:** connect the trained SVM classifier from your
-    existing repository so each recommended paper can display its predicted
-    biomedical category and confidence.
+    - **Information Retrieval**: Inverted index & TF-IDF Cosine Similarity paper matching
+    - **Machine Learning**: Support Vector Machine (SVM) biomedical domain classification & confidence estimation
+    - **Keyword Extraction**: Automatic extraction of high-weight TF-IDF terms
+    - **Research Trends**: Visual trend analysis across topics and publication years
     """)

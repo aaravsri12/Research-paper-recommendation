@@ -1,21 +1,17 @@
 """
-Intelligent Recommendation Module (Phase 5)
+Intelligent Recommendation Module (Phase 4)
 ------------------------------------------------
-Wires the IR engine (engine.py: inverted index + TF-IDF + cosine
-similarity) together with the ML module (svm_classifier.py,
-keyword_extraction.py, learning_roadmap.py, research_gap_analysis.py)
-into a single end-to-end query pipeline:
+Wires the Information Retrieval engine (inverted index + TF-IDF + cosine similarity)
+together with Machine Learning (SVM domain classification & TF-IDF keyword extraction)
+into a unified end-to-end query pipeline:
 
     user query
         -> IR retrieval & ranking (candidate papers)
-        -> SVM domain classification (+ confidence) for each candidate
-        -> keyword extraction for each candidate
-        -> learning roadmap ordering (Beginner -> Advanced) within results
-        -> research-gap lookup restricted to the predicted domain
+        -> SVM domain classification (+ confidence score) for each candidate
+        -> keyword extraction for each candidate paper
 
-Run this after preprocess.py, tfidf.py, inverted_index.py,
-svm_classifier.py, and research_gap_analysis.py have all been run once
-to build their model artifacts.
+Run this after preprocess.py, tfidf.py, inverted_index.py, and svm_classifier.py
+have all been run to build their respective artifacts.
 """
 
 import pickle
@@ -25,7 +21,6 @@ import pandas as pd
 from sklearn.metrics.pairwise import cosine_similarity
 
 from keyword_extraction import extract_keywords
-from learning_roadmap import generate_roadmap
 
 TOP_K_RESULTS = 5
 
@@ -52,12 +47,6 @@ def load_all_artifacts():
     with open("models/label_encoder.pkl", "rb") as file:
         label_encoder = pickle.load(file)
 
-    gap_report = None
-    try:
-        gap_report = pd.read_csv("dataset/research_gap_report.csv")
-    except FileNotFoundError:
-        pass  # research_gap_analysis.py hasn't been run yet - gaps just won't be shown
-
     return {
         "df": df,
         "vectorizer": vectorizer,
@@ -65,7 +54,6 @@ def load_all_artifacts():
         "inverted_index": inverted_index,
         "svm_model": svm_model,
         "label_encoder": label_encoder,
-        "gap_report": gap_report,
     }
 
 
@@ -119,21 +107,18 @@ def classify_candidates(ranked, artifacts):
 
 
 def recommend(query, top_k=TOP_K_RESULTS, artifacts=None):
-    """Full pipeline: retrieval -> classification -> keywords -> roadmap -> gaps."""
+    """Full pipeline: retrieval -> classification -> keyword extraction."""
     if artifacts is None:
         artifacts = load_all_artifacts()
 
     df = artifacts["df"]
     vectorizer = artifacts["vectorizer"]
-    tfidf_matrix = artifacts["tfidf_matrix"]
-    gap_report = artifacts["gap_report"]
 
     ranked = retrieve_candidates(query, artifacts, top_k)
     if not ranked:
-        return {"query": query, "results": [], "roadmap": [], "research_gaps": []}
+        return {"query": query, "results": []}
 
     classifications = classify_candidates(ranked, artifacts)
-    doc_indices = [idx for idx, _ in ranked]
 
     results = []
     for idx, score in ranked:
@@ -151,21 +136,9 @@ def recommend(query, top_k=TOP_K_RESULTS, artifacts=None):
             }
         )
 
-    roadmap = generate_roadmap(doc_indices, df, vectorizer, tfidf_matrix)
-
-    research_gaps = []
-    if gap_report is not None and results:
-        top_topic = results[0]["predicted_topic"]
-        matching = gap_report[gap_report["dominant_topic"] == top_topic]
-        research_gaps = matching.sort_values("gap_score", ascending=False).head(3).to_dict(
-            "records"
-        )
-
     return {
         "query": query,
         "results": results,
-        "roadmap": roadmap,
-        "research_gaps": research_gaps,
     }
 
 
@@ -181,18 +154,6 @@ def print_report(report):
         print(f"Domain      : {r['predicted_topic']} (confidence={r['classification_confidence']})")
         print(f"Keywords    : {', '.join(r['keywords'])}")
         print("-" * 80)
-
-    if report["roadmap"]:
-        print("\nLEARNING ROADMAP (Beginner -> Advanced)")
-        print("=" * 80)
-        for step in report["roadmap"]:
-            print(f"Step {step['step']} [{step['level']}]: {step['title']}")
-
-    if report["research_gaps"]:
-        print("\nPOTENTIAL RESEARCH GAPS IN THIS DOMAIN")
-        print("=" * 80)
-        for gap in report["research_gaps"]:
-            print(f"- Top terms: {gap['top_terms']} (gap_score={gap['gap_score']}, papers={gap['num_papers']})")
 
 
 if __name__ == "__main__":
