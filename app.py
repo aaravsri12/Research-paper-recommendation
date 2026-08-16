@@ -1,346 +1,213 @@
 import re
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import streamlit as st
-
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-import pickle
 
-# ------------------------------------------------------------
-# CONFIG
-# ------------------------------------------------------------
-st.set_page_config(
-    page_title="BioPaper AI",
-    page_icon="🔬",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+st.set_page_config(page_title="Research Paper Recommendation System", page_icon="🔬", layout="wide", initial_sidebar_state="expanded")
 
-DATA_PATH = "dataset/processed_dataset.csv"
-
-# ------------------------------------------------------------
-# CSS
-# ------------------------------------------------------------
 st.markdown("""
 <style>
-[data-testid="stAppViewContainer"] {
-    background: #f7f9fc;
-}
-.block-container {
-    padding-top: 2rem;
-    padding-bottom: 3rem;
-    max-width: 1400px;
-}
-.hero {
-    padding: 2rem 2.2rem;
-    border-radius: 22px;
-    background: linear-gradient(135deg, #0f172a, #1e3a5f);
-    color: white;
-    margin-bottom: 1.5rem;
-}
-.hero h1 {
-    font-size: 2.6rem;
-    margin: 0;
-}
-.hero p {
-    font-size: 1.05rem;
-    opacity: .88;
-    margin-top: .5rem;
-}
-.card {
-    background: white;
-    border: 1px solid #e7ebf0;
-    border-radius: 16px;
-    padding: 1.15rem 1.25rem;
-    margin-bottom: 1rem;
-    box-shadow: 0 4px 14px rgba(15,23,42,.04);
-}
-.paper-title {
-    font-size: 1.12rem;
-    font-weight: 700;
-    line-height: 1.35;
-}
-.muted {
-    color: #64748b;
-    font-size: .88rem;
-}
-.badge {
-    display: inline-block;
-    padding: .22rem .55rem;
-    border-radius: 999px;
-    background: #eef2ff;
-    color: #4338ca;
-    font-size: .78rem;
-    margin: .12rem;
-}
-.section-title {
-    font-size: 1.55rem;
-    font-weight: 750;
-    margin: 1rem 0 .8rem;
-}
+.main .stMarkdown, .main .stMarkdown p, .main .stMarkdown li { color: #f1f5f9 !important; }
+.main .stMarkdown h1, .main .stMarkdown h2, .main .stMarkdown h3, .main .stMarkdown h4 { color: #ffffff !important; }
+.hero { padding: 1.6rem 2rem; border-radius: 18px; background: linear-gradient(135deg, #0f172a, #1e3a5f); color: white; margin-bottom: 1.5rem; }
+.hero h1, .hero p { color: white !important; }
+.paper-card { background: #ffffff; color: #111827; border: 1px solid #e5e7eb; border-radius: 16px; padding: 1.15rem 1.25rem; margin-bottom: 1rem; }
+.paper-card * { color: #111827 !important; }
+.paper-title { color: #111827 !important; font-size: 1.08rem; font-weight: 700; }
+.small-muted { color: #64748b !important; font-size: 0.86rem; }
+.badge { display: inline-block; padding: .22rem .55rem; border-radius: 999px; background: #eef2ff; color: #4338ca !important; font-size: .78rem; margin: .12rem; }
+.about-text, .about-text * { color: #f1f5f9 !important; }
+[data-testid="stMetricLabel"] { color: #f1f5f9 !important; }
+[data-testid="stMetricValue"] { color: #f1f5f9 !important; }
+[data-testid="stExpander"] * { color: #f1f5f9 !important; }
+.stButton > button { border-radius: 9px; }
 </style>
 """, unsafe_allow_html=True)
 
-# ------------------------------------------------------------
-# DATA & ARTIFACT LOADERS
-# ------------------------------------------------------------
+ROOT = Path(__file__).resolve().parent
+DATA_PATH = ROOT / "processed_dataset.csv"
+
 @st.cache_data
 def load_data():
-    try:
-        df = pd.read_csv(DATA_PATH)
-    except FileNotFoundError:
-        df = pd.read_csv("processed_dataset.csv")
+    if not DATA_PATH.exists():
+        st.error("processed_dataset.csv was not found. Keep the CSV in the same folder as app.py.")
+        st.stop()
+    data = pd.read_csv(DATA_PATH)
+    required_columns = ["title", "abstract", "journal", "month_year", "keywords", "major_topic", "pmid", "doi", "research_type", "processed_text"]
+    for column in required_columns:
+        if column not in data.columns:
+            data[column] = ""
+        data[column] = data[column].fillna("").astype(str)
+    return data
 
-    for c in ["title", "abstract", "keywords", "major_topic", "journal",
-              "research_type", "doi", "month_year", "pmid", "processed_text"]:
-        if c not in df.columns:
-            df[c] = ""
-        df[c] = df[c].fillna("").astype(str)
-    return df
-
-@st.cache_resource
-def load_ml_models():
-    svm_model = None
-    label_encoder = None
-    try:
-        with open("models/svm_classifier.pkl", "rb") as f:
-            svm_model = pickle.load(f)
-        with open("models/label_encoder.pkl", "rb") as f:
-            label_encoder = pickle.load(f)
-    except FileNotFoundError:
-        pass
-    return svm_model, label_encoder
+df = load_data()
 
 @st.cache_resource
 def build_search_index(texts):
-    vectorizer = TfidfVectorizer(
-        stop_words="english",
-        max_features=5000,
-    )
+    vectorizer = TfidfVectorizer(stop_words="english", max_features=5000, ngram_range=(1, 2), min_df=2)
     matrix = vectorizer.fit_transform(texts)
     return vectorizer, matrix
 
-df = load_data()
 vectorizer, tfidf_matrix = build_search_index(df["processed_text"].tolist())
-svm_model, label_encoder = load_ml_models()
 
-# ------------------------------------------------------------
-# HELPERS
-# ------------------------------------------------------------
-def clean_query(q):
-    q = q.lower()
-    q = re.sub(r"[^a-z0-9\s-]", " ", q)
-    return re.sub(r"\s+", " ", q).strip()
+def clean_query(query):
+    query = query.lower()
+    query = re.sub(r"[^a-z0-9\s-]", " ", query)
+    return re.sub(r"\s+", " ", query).strip()
 
-def search_papers(query, top_k=5, topic_filter="All"):
-    q = clean_query(query)
-    if not q:
-        return pd.DataFrame()
-
-    qv = vectorizer.transform([q])
-    scores = cosine_similarity(qv, tfidf_matrix).ravel()
-
-    if topic_filter != "All":
-        allowed = df["major_topic"].eq(topic_filter).to_numpy()
-        scores[~allowed] = -1
-
-    idx = np.argsort(scores)[::-1]
-    idx = [i for i in idx if scores[i] > 0][:top_k]
-
-    result = df.iloc[idx].copy()
-    result["similarity"] = scores[idx]
-
-    # Predict topic using SVM if available
-    if svm_model is not None and label_encoder is not None:
-        sub_matrix = tfidf_matrix[idx]
-        preds = svm_model.predict(sub_matrix)
-        probs = svm_model.predict_proba(sub_matrix)
-        predicted_topics = [label_encoder.inverse_transform([p])[0] for p in preds]
-        confidences = [float(probs[i].max()) for i in range(len(preds))]
-        result["predicted_topic"] = predicted_topics
-        result["confidence"] = confidences
-    else:
-        result["predicted_topic"] = result["major_topic"]
-        result["confidence"] = 1.0
-
-    return result
-
-def extract_keywords_fn(text, n=8):
+def extract_keywords(text, n=8):
+    text = clean_query(text)
     if not text:
         return []
-    vec = TfidfVectorizer(
-        stop_words="english",
-        max_features=1000,
-    )
-    try:
-        x = vec.fit_transform([text])
-        vals = x.toarray()[0]
-        terms = np.array(vec.get_feature_names_out())
-        order = vals.argsort()[::-1]
-        return terms[order[:n]].tolist()
-    except Exception:
-        return []
+    words = [word for word in text.split() if len(word) > 3]
+    return list(dict.fromkeys(words))[:n]
+
+def search_papers(query, top_k=5, topic_filter="All"):
+    query = clean_query(query)
+    if not query:
+        return pd.DataFrame()
+    query_vector = vectorizer.transform([query])
+    scores = cosine_similarity(query_vector, tfidf_matrix).ravel()
+    if topic_filter != "All":
+        allowed = df["major_topic"].str.lower().eq(topic_filter.lower()).to_numpy()
+        scores[~allowed] = -1
+    ranked_indices = np.argsort(scores)[::-1]
+    ranked_indices = [i for i in ranked_indices if scores[i] > 0][:top_k]
+    if not ranked_indices:
+        return pd.DataFrame()
+    results = df.iloc[ranked_indices].copy()
+    results["similarity"] = scores[ranked_indices]
+    return results
+
+def show_paper(rank, row):
+    title = row["title"] or "Untitled Paper"
+    journal = row["journal"] or "Journal not available"
+    year = row["month_year"] or "Date not available"
+    pmid = row["pmid"] or "Not available"
+    topic = row["major_topic"] or "Not classified"
+    research_type = row["research_type"] or "Not specified"
+    abstract = row["abstract"] or "Abstract not available."
+    keywords = row["keywords"]
+    if keywords:
+        keyword_list = [x.strip() for x in re.split(r"[,;|]", keywords) if x.strip()][:8]
+    else:
+        keyword_list = extract_keywords(f"{row['title']} {row['abstract']}")
+    badges = " ".join(f'<span class="badge">{k}</span>' for k in keyword_list)
+    st.markdown(f"""
+    <div class="paper-card">
+        <div class="paper-title">{rank}. {title}</div>
+        <div class="small-muted">{journal} • {year} • PMID: {pmid}</div><br>
+        <b>Similarity:</b> {row["similarity"]:.3f}
+        &nbsp;&nbsp;&nbsp; <b>Topic:</b> {topic}
+        &nbsp;&nbsp;&nbsp; <b>Research Type:</b> {research_type}<br><br>
+        <b>Keywords:</b><br>{badges}
+    </div>
+    """, unsafe_allow_html=True)
+    with st.expander("Abstract & details"):
+        st.write(abstract)
+        if row["doi"]:
+            st.write(f"DOI: {row['doi']}")
 
 @st.cache_data
 def trend_data():
-    x = df.copy()
-    x["year"] = pd.to_numeric(
-        x["month_year"].str.extract(r"(\d{4})")[0], errors="coerce"
-    )
-    return x
+    data = df.copy()
+    data["year"] = pd.to_numeric(data["month_year"].str.extract(r"(\d{4})")[0], errors="coerce")
+    data = data.dropna(subset=["year"])
+    return data.groupby("year").size().sort_index().rename("Papers").to_frame()
 
-# ------------------------------------------------------------
-# SIDEBAR
-# ------------------------------------------------------------
 with st.sidebar:
-    st.markdown("## 🔬 BioPaper AI")
-    st.caption("Biomedical Research Paper Recommendation System")
-    page = st.radio(
-        "Navigate",
-        ["Search", "Research Trends", "About"],
-        index=0,
-    )
+    st.markdown("<h2 style='color:white;'>Research Paper<br>Recommendation System</h2>", unsafe_allow_html=True)
+    st.write("Intelligent biomedical research discovery, recommendation and analysis.")
+    st.markdown("### Navigate")
+    page = st.radio("Navigate", ["Search", "Research Trends", "About"], label_visibility="collapsed")
     st.divider()
-    st.caption(f"Dataset: {len(df):,} processed papers")
-    st.caption("TF-IDF • Cosine Similarity • SVM Classifier")
+    st.write(f"Dataset: **{len(df):,} processed papers**")
+    st.write("TF-IDF • Cosine Similarity")
+    st.info("The current UI uses the processed CSV directly. The SVM classifier can be connected once the final trained model and label mapping are available.")
 
-# ------------------------------------------------------------
-# HERO
-# ------------------------------------------------------------
-st.markdown("""
-<div class="hero">
-    <h1>🔬 BioPaper AI</h1>
-    <p>Intelligent biomedical research discovery, recommendation and classification.</p>
-</div>
-""", unsafe_allow_html=True)
-
-# ============================================================
-# SEARCH
-# ============================================================
 if page == "Search":
-    st.markdown('<div class="section-title">Find relevant research papers</div>',
-                unsafe_allow_html=True)
-
-    c1, c2, c3 = st.columns([5, 1.3, 1.5])
-    with c1:
-        query = st.text_input(
-            "Research query",
-            placeholder="Try: cancer detection using deep learning",
-            label_visibility="collapsed",
-        )
-    with c2:
+    st.markdown("""
+    <div class="hero">
+        <h1>🔬 Research Paper Recommendation System</h1>
+        <p>Search biomedical literature and find papers related to your research topic.</p>
+    </div>
+    """, unsafe_allow_html=True)
+    col1, col2 = st.columns([4, 1])
+    with col1:
+        query = st.text_input("Research topic", placeholder="Example: brain tumor detection using MRI", label_visibility="collapsed")
+    with col2:
         top_k = st.selectbox("Results", [3, 5, 10], index=1)
-    with c3:
-        topics = ["All"] + sorted(
-            [x for x in df["major_topic"].unique() if x and x != "Unknown"]
-        )
-        topic = st.selectbox("Topic", topics, index=0)
-
-    search = st.button("🔍 Search Papers", type="primary", use_container_width=True)
-
-    if search:
-        if not query.strip():
-            st.warning("Enter a research topic first.")
-        else:
-            with st.spinner("Searching the biomedical literature..."):
-                results = search_papers(query, top_k, topic)
-            st.session_state["results"] = results
-            st.session_state["query"] = query
-
+    topics = sorted(t for t in df["major_topic"].unique() if t.strip())
+    topic_filter = st.selectbox("Research topic filter", ["All"] + topics)
+    search_clicked = st.button("🔍 Search Papers", type="primary", use_container_width=True)
+    if search_clicked:
+        st.session_state["results"] = search_papers(query, top_k, topic_filter)
     results = st.session_state.get("results", pd.DataFrame())
-
     if not results.empty:
-        st.divider()
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Results", len(results))
-        m2.metric("Top Similarity", f"{results.iloc[0]['similarity']:.3f}")
-        m3.metric(
-            "Predicted Domain",
-            results.iloc[0]["predicted_topic"] if results.iloc[0]["predicted_topic"] != "Unknown"
-            else "Unknown",
-        )
-
-        st.markdown("### 📄 Recommended Papers")
-
+        metric1, metric2, metric3 = st.columns(3)
+        with metric1: st.metric("Results", len(results))
+        with metric2: st.metric("Top Similarity", f"{results['similarity'].max():.3f}")
+        with metric3: st.metric("Top Topic", results.iloc[0]["major_topic"] or "Not classified")
+        st.markdown("## 📄 Recommended Papers")
         for rank, (_, row) in enumerate(results.iterrows(), 1):
-            st.markdown('<div class="card">', unsafe_allow_html=True)
-            st.markdown(
-                f'<div class="paper-title">{rank}. {row["title"]}</div>',
-                unsafe_allow_html=True,
-            )
-            st.markdown(
-                f'<span class="muted">{row["journal"]} • {row["month_year"]} • '
-                f'PMID: {row["pmid"]}</span>',
-                unsafe_allow_html=True,
-            )
+            show_paper(rank, row)
+    elif search_clicked:
+        st.warning("No matching papers were found. Try a broader research topic.")
+    else:
+        st.info("Enter a biomedical research topic above and click Search Papers.")
 
-            a, b, c = st.columns(3)
-            a.metric("Similarity Score", f"{row['similarity']:.3f}")
-            b.metric("Predicted Domain (SVM)", f"{row['predicted_topic']}")
-            c.metric("SVM Confidence", f"{row['confidence']:.0%}")
-
-            with st.expander("Abstract & details"):
-                st.write(row["abstract"])
-                kws = row["keywords"]
-                if not kws or kws == "nan":
-                    kws_list = extract_keywords_fn(row["processed_text"])
-                else:
-                    kws_list = [x.strip() for x in re.split(r"[;,|]", kws) if x.strip()]
-                if kws_list:
-                    st.markdown(
-                        "**Keywords:** " +
-                        " ".join(f'<span class="badge">{k}</span>' for k in kws_list[:8]),
-                        unsafe_allow_html=True,
-                    )
-                if row["doi"]:
-                    st.caption(f"DOI: {row['doi']}")
-            st.markdown("</div>", unsafe_allow_html=True)
-
-# ============================================================
-# TRENDS
-# ============================================================
 elif page == "Research Trends":
-    st.markdown("### 📈 Research Trends")
-    x = trend_data()
-
-    yearly = x.dropna(subset=["year"]).groupby("year").size()
-    st.markdown("#### Papers published by year")
-    st.line_chart(yearly)
-
-    st.markdown("#### Research topics")
-    topic_counts = (
-        x.loc[x["major_topic"] != "Unknown", "major_topic"]
-        .value_counts()
-        .head(15)
-    )
+    st.title("📈 Research Trends")
+    yearly = trend_data()
+    if yearly.empty:
+        st.warning("Publication year information is not available.")
+    else:
+        st.subheader("Papers by Year")
+        st.line_chart(yearly)
+    st.subheader("Papers by Biomedical Topic")
+    topic_counts = df["major_topic"].replace("", "Unknown").value_counts().head(15)
     st.bar_chart(topic_counts)
-
-    st.markdown("#### Research-type distribution")
-    type_counts = x["research_type"].value_counts().head(15)
+    st.subheader("Research Type Distribution")
+    type_counts = df["research_type"].replace("", "Unknown").value_counts().head(10)
     st.bar_chart(type_counts)
 
-# ============================================================
-# ABOUT
-# ============================================================
 else:
-    st.markdown("### ℹ️ About BioPaper AI")
-    st.write(
-        "BioPaper AI is a biomedical research-paper discovery interface "
-        "built around Information Retrieval (IR) and Support Vector Machine (SVM) classification."
-    )
-
-    a, b, c = st.columns(3)
-    a.metric("Processed Papers", f"{len(df):,}")
-    b.metric("TF-IDF Features", "5,000 max")
-    c.metric("Search & ML Engine", "Cosine Similarity + SVM")
-
+    st.title("ℹ️ About the Project")
     st.markdown("""
-    **Core Features:**
-
-    - **Information Retrieval**: Inverted index & TF-IDF Cosine Similarity paper matching
-    - **Machine Learning**: Support Vector Machine (SVM) biomedical domain classification & confidence estimation
-    - **Keyword Extraction**: Automatic extraction of high-weight TF-IDF terms
-    - **Research Trends**: Visual trend analysis across topics and publication years
-    """)
+    <div class="about-text">
+    <h2>Research Paper Recommendation System</h2>
+    <p>This project is designed to help students and researchers find relevant biomedical research papers more easily.</p>
+    <h3>Main Techniques</h3>
+    <ul>
+        <li>Text preprocessing</li>
+        <li>TF-IDF vectorization</li>
+        <li>Cosine similarity</li>
+        <li>Information retrieval</li>
+        <li>Paper ranking</li>
+        <li>Keyword extraction</li>
+    </ul>
+    <h3>How the Search Works</h3>
+    <ol>
+        <li>The user enters a research topic.</li>
+        <li>The query is cleaned and converted into a TF-IDF vector.</li>
+        <li>Cosine similarity is calculated between the query and the research papers.</li>
+        <li>Papers are ranked according to their similarity score.</li>
+        <li>The most relevant papers are displayed to the user.</li>
+    </ol>
+    <h3>Dataset</h3>
+    <p>The application uses the processed biomedical research paper dataset available in <code>processed_dataset.csv</code>.</p>
+    <h4> Team Members</h4>
+    <ul>Aarav Srivastava</ul>
+    <ul>Sachin Suman Singh </ul>
+    <ul>Angna Agarwal</ul>
+    </div>
+    """, unsafe_allow_html=True)
+    st.divider()
+    col1, col2, col3 = st.columns(3)
+    with col1: st.metric("Papers", f"{len(df):,}")
+    with col2: st.metric("Topics", df["major_topic"].replace("", np.nan).nunique())
+    with col3: st.metric("Journals", df["journal"].replace("", np.nan).nunique())
